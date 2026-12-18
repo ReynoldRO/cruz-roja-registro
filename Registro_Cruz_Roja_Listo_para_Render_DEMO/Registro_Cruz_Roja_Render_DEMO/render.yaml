@@ -1,12 +1,17 @@
-# Blueprint de DEMOSTRACIÓN para Render. No apto para producción institucional.
+# Render Free sirve la aplicación; Supabase Free conserva los datos.
+# DATABASE_URL se configura manualmente en Render > Environment.
 services:
   - type: web
-    name: registro-cruz-roja-demo
+    name: registro-cruz-roja
     runtime: python
     plan: free
     buildCommand: pip install -r requirements.txt
     startCommand: python main.py
     envVars:
+      - key: APP_ENV
+        value: production
+      - key: DATABASE_URL
+        sync: false
       - key: MODO_PRUEBA
         value: "0"
       - key: MODO_DEMO_WEB
@@ -16,4 +21,6 @@ services:
       - key: ADMIN_PASSWORD
         generateValue: true
       - key: COOKIE_SECRET
+        generateValue: true
+      - key: QR_TOKEN
         generateValue: true

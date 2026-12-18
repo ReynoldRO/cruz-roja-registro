@@ -15,6 +15,8 @@ from pathlib import Path
 import re
 import secrets
 import sqlite3
+import threading
+import time
 from http import HTTPStatus
 from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -26,6 +28,11 @@ INSTANCE = Path(os.environ.get('INSTANCE_DIR', ROOT / 'instance'))
 INSTANCE.mkdir(parents=True, exist_ok=True)
 CONFIG_PATH = INSTANCE / 'config.json'
 DB_PATH = INSTANCE / 'marcaciones.sqlite3'
+DATABASE_URL = os.environ.get('DATABASE_URL', '').strip()
+DB_BACKEND = 'postgres' if DATABASE_URL else 'sqlite'
+APP_ENV = os.environ.get('APP_ENV', 'development').lower()
+if APP_ENV == 'production' and not DATABASE_URL:
+    raise RuntimeError('Falta DATABASE_URL. Configurá Supabase en Render; no se iniciará con SQLite temporal.')
 SPLINE_URL = os.environ.get('SPLINE_URL', 'https://prod.spline.design/o7iHSd2VqAQyrOFn/scene.splinecode')
 
 
@@ -76,18 +83,84 @@ def iso_utc(now=None):
     return (now or utc_now()).isoformat(timespec='seconds')
 
 
+class PgConnection:
+    """Adaptador pequeño para conservar la interfaz SQL usada por la app."""
+    def __init__(self, dsn):
+        try:
+            import psycopg2
+            from psycopg2.extras import DictCursor
+        except ImportError as exc:
+            raise RuntimeError('Falta psycopg2-binary. Instalá requirements.txt.') from exc
+        self.raw = psycopg2.connect(dsn, sslmode='require', connect_timeout=15,
+                                    application_name='cruz-roja-registro')
+        self.cursor_factory = DictCursor
+
+    def execute(self, sql, params=None):
+        cursor = self.raw.cursor(cursor_factory=self.cursor_factory)
+        # Las consultas de la aplicación usan ? como marcador; psycopg2 usa %s.
+        cursor.execute(sql.replace('?', '%s'), params or ())
+        return cursor
+
+    def executescript(self, script):
+        cursor = self.raw.cursor(cursor_factory=self.cursor_factory)
+        for statement in script.split(';'):
+            if statement.strip():
+                cursor.execute(statement)
+        cursor.close()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        try:
+            if exc_type is None:
+                self.raw.commit()
+            else:
+                self.raw.rollback()
+        finally:
+            self.raw.close()
+        return False
+
+
 def db():
+    if DB_BACKEND == 'postgres':
+        return PgConnection(DATABASE_URL)
     conn = sqlite3.connect(DB_PATH, timeout=15)
     conn.row_factory = sqlite3.Row
     conn.execute('PRAGMA busy_timeout = 15000')
     conn.execute('PRAGMA foreign_keys = ON')
+    conn.execute('PRAGMA synchronous = FULL')
     return conn
 
 
+def migrar_base_legacy_si_disponible():
+    """Copia de forma consistente la SQLite antigua al disco persistente,
+    si el archivo efímero todavía existe al arrancar el nuevo despliegue.
+    No reemplaza ni sobrescribe una base ya creada en el disco persistente.
+    """
+    legacy = ROOT / 'instance' / 'marcaciones.sqlite3'
+    try:
+        if DB_PATH.exists() or not legacy.is_file() or legacy.resolve() == DB_PATH.resolve():
+            return False
+        DB_PATH.parent.mkdir(parents=True, exist_ok=True)
+        with sqlite3.connect(f'file:{legacy.as_posix()}?mode=ro', uri=True) as origen:
+            with sqlite3.connect(DB_PATH) as destino:
+                origen.backup(destino)
+        print('[ALMACENAMIENTO] Base SQLite anterior copiada al disco persistente.')
+        return True
+    except Exception as exc:
+        try:
+            if DB_PATH.exists():
+                DB_PATH.unlink()
+        except OSError:
+            pass
+        print(f'[ALMACENAMIENTO] No se pudo migrar la base anterior: {type(exc).__name__}')
+        return False
+
+
 def init_db():
-    with db() as conn:
-        conn.execute('PRAGMA journal_mode=WAL')
-        conn.executescript('''
+    if DB_BACKEND == 'postgres':
+        schema = '''
             CREATE TABLE IF NOT EXISTS operarios (
                 codigo TEXT PRIMARY KEY,
                 nombre TEXT NOT NULL,
@@ -95,7 +168,7 @@ def init_db():
                 creado_utc TEXT NOT NULL
             );
             CREATE TABLE IF NOT EXISTS turnos (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                id BIGSERIAL PRIMARY KEY,
                 codigo TEXT NOT NULL REFERENCES operarios(codigo),
                 entrada_utc TEXT NOT NULL,
                 entrada_celular TEXT NOT NULL,
@@ -106,11 +179,18 @@ def init_db():
             );
             CREATE UNIQUE INDEX IF NOT EXISTS uq_turno_abierto
                 ON turnos(codigo) WHERE salida_utc IS NULL;
+            CREATE UNIQUE INDEX IF NOT EXISTS uq_turno_codigo_entrada
+                ON turnos(codigo, entrada_utc);
             CREATE INDEX IF NOT EXISTS ix_turnos_entrada ON turnos(entrada_utc DESC);
             CREATE TABLE IF NOT EXISTS intentos_admin (
                 ip TEXT NOT NULL, fallo_utc TEXT NOT NULL
             );
             CREATE INDEX IF NOT EXISTS ix_intentos_admin ON intentos_admin(ip, fallo_utc);
+            CREATE TABLE IF NOT EXISTS limpiezas_mensuales (
+                mes TEXT PRIMARY KEY,
+                ejecutada_utc TEXT NOT NULL,
+                turnos_eliminados INTEGER NOT NULL DEFAULT 0
+            );
             CREATE TABLE IF NOT EXISTS sesiones (
                 sid_hash TEXT PRIMARY KEY,
                 administrador INTEGER NOT NULL DEFAULT 0,
@@ -118,7 +198,128 @@ def init_db():
                 csrf TEXT NOT NULL,
                 expira_utc TEXT NOT NULL
             );
-        ''')
+        '''
+        with db() as conn:
+            conn.executescript(schema)
+    else:
+        with db() as conn:
+            conn.execute('PRAGMA journal_mode=WAL')
+            conn.executescript('''
+                CREATE TABLE IF NOT EXISTS operarios (
+                    codigo TEXT PRIMARY KEY,
+                    nombre TEXT NOT NULL,
+                    apellido TEXT NOT NULL,
+                    creado_utc TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS turnos (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    codigo TEXT NOT NULL REFERENCES operarios(codigo),
+                    entrada_utc TEXT NOT NULL,
+                    entrada_celular TEXT NOT NULL,
+                    entrada_zona TEXT NOT NULL,
+                    salida_utc TEXT,
+                    salida_celular TEXT,
+                    salida_zona TEXT
+                );
+                CREATE UNIQUE INDEX IF NOT EXISTS uq_turno_abierto
+                    ON turnos(codigo) WHERE salida_utc IS NULL;
+                CREATE UNIQUE INDEX IF NOT EXISTS uq_turno_codigo_entrada
+                    ON turnos(codigo, entrada_utc);
+                CREATE INDEX IF NOT EXISTS ix_turnos_entrada ON turnos(entrada_utc DESC);
+                CREATE TABLE IF NOT EXISTS intentos_admin (
+                    ip TEXT NOT NULL, fallo_utc TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS ix_intentos_admin ON intentos_admin(ip, fallo_utc);
+                CREATE TABLE IF NOT EXISTS limpiezas_mensuales (
+                    mes TEXT PRIMARY KEY,
+                    ejecutada_utc TEXT NOT NULL,
+                    turnos_eliminados INTEGER NOT NULL DEFAULT 0
+                );
+                CREATE TABLE IF NOT EXISTS sesiones (
+                    sid_hash TEXT PRIMARY KEY,
+                    administrador INTEGER NOT NULL DEFAULT 0,
+                    permiso_escaneo_hasta TEXT,
+                    csrf TEXT NOT NULL,
+                    expira_utc TEXT NOT NULL
+                );
+            ''')
+
+
+def limpiar_marcaciones_antiguas(now=None, force=False):
+    """El día 4 (o al recuperar un servicio atrasado) elimina turnos cerrados
+    que terminaron antes del inicio del mes actual en hora de Costa Rica.
+    Conserva operarios y turnos abiertos.
+    """
+    local_now = (now or utc_now()).astimezone(TZ_LOCAL)
+    if not force and local_now.day < 4:
+        return 0
+
+    mes = local_now.strftime('%Y-%m')
+    inicio_mes_local = dt.datetime(local_now.year, local_now.month, 1, tzinfo=TZ_LOCAL)
+    inicio_mes_utc = iso_utc(inicio_mes_local.astimezone(TZ_UTC))
+
+    with db() as conn:
+        if DB_BACKEND == 'postgres':
+            lock_ok = conn.execute('SELECT pg_try_advisory_xact_lock(7319042026)').fetchone()[0]
+            if not lock_ok:
+                return 0
+        else:
+            conn.execute('BEGIN IMMEDIATE')
+        ya_ejecutada = conn.execute(
+            'SELECT 1 FROM limpiezas_mensuales WHERE mes=?', (mes,)
+        ).fetchone()
+        if ya_ejecutada:
+            return 0
+
+        resultado = conn.execute(
+            '''DELETE FROM turnos
+               WHERE salida_utc IS NOT NULL AND salida_utc < ?''',
+            (inicio_mes_utc,)
+        )
+        eliminados = max(0, resultado.rowcount)
+        conn.execute(
+            'INSERT INTO limpiezas_mensuales(mes, ejecutada_utc, turnos_eliminados) VALUES (?, ?, ?)',
+            (mes, iso_utc(), eliminados)
+        )
+        conn.execute('DELETE FROM sesiones WHERE expira_utc < ?', (iso_utc(),))
+        conn.execute(
+            'DELETE FROM intentos_admin WHERE fallo_utc < ?',
+            (iso_utc(utc_now() - dt.timedelta(days=15)),)
+        )
+        if eliminados:
+            print(f'[RETENCION] {mes}: {eliminados} marcaciones antiguas eliminadas.')
+        else:
+            print(f'[RETENCION] {mes}: no había marcaciones antiguas para eliminar.')
+        return eliminados
+
+
+def siguiente_limpieza_local(now=None):
+    local_now = (now or utc_now()).astimezone(TZ_LOCAL)
+    objetivo = dt.datetime(local_now.year, local_now.month, 4, 0, 0, tzinfo=TZ_LOCAL)
+    if local_now >= objetivo:
+        if local_now.month == 12:
+            objetivo = dt.datetime(local_now.year + 1, 1, 4, 0, 0, tzinfo=TZ_LOCAL)
+        else:
+            objetivo = dt.datetime(local_now.year, local_now.month + 1, 4, 0, 0, tzinfo=TZ_LOCAL)
+    return objetivo
+
+
+def trabajador_limpieza_mensual():
+    """Espera hasta el próximo día 4 a las 00:00 de Costa Rica.
+    Si el servicio se reinicia después de esa hora, start() recupera la tarea.
+    """
+    while True:
+        try:
+            ahora = utc_now().astimezone(TZ_LOCAL)
+            objetivo = siguiente_limpieza_local(ahora)
+            espera = max(1, (objetivo - ahora).total_seconds())
+            # Recalcula cada hora para tolerar cambios/reajustes del reloj del host.
+            time.sleep(min(espera, 3600))
+            if utc_now().astimezone(TZ_LOCAL) >= objetivo:
+                limpiar_marcaciones_antiguas()
+        except Exception as exc:
+            print(f'[RETENCION] Error al ejecutar limpieza mensual: {type(exc).__name__}')
+            time.sleep(60)
 
 
 def session_hash(sid):
@@ -234,7 +435,7 @@ def horas_mes(conn, mes):
     inicio, fin = limites_mes_utc(mes)
     operarios = conn.execute("""SELECT o.*, EXISTS(SELECT 1 FROM turnos t
         WHERE t.codigo=o.codigo AND t.salida_utc IS NULL) AS presente
-        FROM operarios o ORDER BY o.apellido COLLATE NOCASE, o.nombre COLLATE NOCASE""").fetchall()
+        FROM operarios o ORDER BY lower(o.apellido), lower(o.nombre)""").fetchall()
     turnos = conn.execute("""SELECT id, codigo, entrada_utc, salida_utc
         FROM turnos WHERE entrada_utc < ? AND (salida_utc > ? OR salida_utc IS NULL)
         ORDER BY entrada_utc DESC""", (iso_utc(fin), iso_utc(inicio))).fetchall()
@@ -592,41 +793,64 @@ class Handler(BaseHTTPRequestHandler):
                 return self.json_response({'ok': False, 'error': 'Ingresá nombre y apellido válidos.'}, 422)
             if not valid_local_timestamp(reloj):
                 return self.json_response({'ok': False, 'error': 'No se recibió una fecha válida del celular.'}, 422)
-            with conn:  # Transacción atómica: no perder entrada/salida ni permiso.
+            # Una sola transacción por marcación. En PostgreSQL se bloquea la fila
+            # del operario para serializar dos teléfonos marcando el mismo código.
+            if DB_BACKEND == 'sqlite':
                 conn.execute('BEGIN IMMEDIATE')
-                # Revalidar sesión tras adquirir el bloqueo de escritura.
                 s = get_session(conn, self.session_id())
-                if not valid_scan(s) or data.get('csrf') != s['csrf']:
-                    return self.json_response({'ok': False, 'error': 'Escaneá nuevamente el QR.'}, 403)
+            else:
+                # Bloquea la sesión: dos POST simultáneos no pueden consumir el mismo escaneo.
+                sid_actual = self.session_id()
+                s = conn.execute('SELECT * FROM sesiones WHERE sid_hash=? FOR UPDATE',
+                                 (session_hash(sid_actual),)).fetchone() if sid_actual else None
+                if s and s['expira_utc'] <= iso_utc():
+                    s = None
+            if not valid_scan(s) or data.get('csrf') != s['csrf']:
+                return self.json_response({'ok': False, 'error': 'Escaneá nuevamente el QR.'}, 403)
+            ahora = iso_utc()
+            if DB_BACKEND == 'postgres':
+                conn.execute('''INSERT INTO operarios(codigo,nombre,apellido,creado_utc)
+                    VALUES (?, ?, ?, ?) ON CONFLICT (codigo) DO NOTHING''',
+                    (codigo, nombre, apellido, ahora))
+                op = conn.execute('SELECT * FROM operarios WHERE codigo=? FOR UPDATE', (codigo,)).fetchone()
+            else:
                 op = conn.execute('SELECT * FROM operarios WHERE codigo=?', (codigo,)).fetchone()
-                turno = conn.execute('SELECT id FROM turnos WHERE codigo=? AND salida_utc IS NULL', (codigo,)).fetchone()
-                ahora = iso_utc()
-                if op and (op['nombre'].casefold() != nombre.casefold() or op['apellido'].casefold() != apellido.casefold()):
-                    return self.json_response({'ok': False, 'error': 'Este código pertenece a otro nombre registrado.'}, 409)
-                if not op:
-                    conn.execute('INSERT INTO operarios VALUES (?, ?, ?, ?)', (codigo, nombre, apellido, ahora))
-                if turno:
-                    conn.execute('UPDATE turnos SET salida_utc=?, salida_celular=?, salida_zona=? WHERE id=?',
-                                 (ahora, reloj, zona, turno['id']))
-                    accion = 'salida'
-                else:
-                    conn.execute('''INSERT INTO turnos(codigo, entrada_utc, entrada_celular, entrada_zona)
-                        VALUES (?, ?, ?, ?)''', (codigo, ahora, reloj, zona))
-                    accion = 'entrada'
-                conn.execute('UPDATE sesiones SET permiso_escaneo_hasta=NULL WHERE sid_hash=?',
-                             (session_hash(self.session_id()),))
+            if op and (op['nombre'].casefold() != nombre.casefold() or op['apellido'].casefold() != apellido.casefold()):
+                return self.json_response({'ok': False, 'error': 'Este código pertenece a otro nombre registrado.'}, 409)
+            if not op:
+                conn.execute('INSERT INTO operarios VALUES (?, ?, ?, ?)', (codigo, nombre, apellido, ahora))
+            turno = conn.execute('SELECT id FROM turnos WHERE codigo=? AND salida_utc IS NULL', (codigo,)).fetchone()
+            if turno:
+                conn.execute('UPDATE turnos SET salida_utc=?, salida_celular=?, salida_zona=? WHERE id=?',
+                             (ahora, reloj, zona, turno['id']))
+                accion = 'salida'
+            else:
+                conn.execute('''INSERT INTO turnos(codigo, entrada_utc, entrada_celular, entrada_zona)
+                    VALUES (?, ?, ?, ?)''', (codigo, ahora, reloj, zona))
+                accion = 'entrada'
+            conn.execute('UPDATE sesiones SET permiso_escaneo_hasta=NULL WHERE sid_hash=?',
+                         (session_hash(self.session_id()),))
             return self.json_response({'ok': True, 'accion': accion, 'nombre': nombre,
                                       'codigo': codigo, 'hora_celular': reloj, 'hora_servidor_utc': ahora})
 
 
 def start():
+    if DB_BACKEND == 'sqlite':
+        migrar_base_legacy_si_disponible()
     init_db()
+    # Recupera una limpieza pendiente si el servicio estuvo detenido el día 4.
+    limpiar_marcaciones_antiguas()
+    threading.Thread(target=trabajador_limpieza_mensual, daemon=True,
+                     name='limpieza-mensual').start()
     host = os.environ.get('HOST', '0.0.0.0')
     print('\n' + '=' * 57)
     print('  REGISTRO DE PERSONAL · CRUZ ROJA (prototipo)')
     print(f'  Ingresar en esta PC: http://localhost:{HTTP_PORT}')
     print(f'  Panel administrativo: http://localhost:{HTTP_PORT}/admin')
-    print(f'  Contraseña admin: {CONFIG["admin_password"]}')
+    if os.environ.get('ADMIN_PASSWORD'):
+        print('  Contraseña admin: configurada en Environment como ADMIN_PASSWORD (no se muestra en Logs).')
+    else:
+        print(f'  Contraseña admin local: {CONFIG["admin_password"]}')
     if MODO_PRUEBA:
         print('  DEMO LOCAL SIN QR: formulario directo en http://localhost:%d' % HTTP_PORT)
         print('  CELULAR LOCAL: http://IP-DE-TU-PC:%d (ambos en misma red Wi-Fi)' % HTTP_PORT)
@@ -635,7 +859,13 @@ def start():
         print('  ADVERTENCIA: cualquiera con el enlace puede suplantar códigos de operario.')
         print('  NO USAR CON DATOS REALES NI PARA ASISTENCIA INSTITUCIONAL.')
     print('  IMPORTANTE: usar una IP de red o URL HTTPS para el QR móvil.')
-    print('  Claves locales guardadas en instance/config.json (NO compartir).')
+    if DB_BACKEND == 'postgres':
+        print('  Base de datos: PostgreSQL externo (DATABASE_URL configurada).')
+    elif INSTANCE_DIR := os.environ.get('INSTANCE_DIR'):
+        print(f'  Almacenamiento SQLite configurado en: {INSTANCE_DIR}')
+    else:
+        print('  Almacenamiento local: carpeta instance/ (en Render Free no es persistente).')
+    print('  No subir instance/config.json, .env ni bases SQLite a GitHub.')
     print('=' * 57 + '\n')
     ThreadingHTTPServer((host, HTTP_PORT), Handler).serve_forever()
 
